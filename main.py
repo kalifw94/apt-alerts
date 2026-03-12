@@ -9,11 +9,12 @@ import math
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from datetime import datetime
+from bs4 import BeautifulSoup
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
-# ── Config from environment variables ────────────────────────────────────────
+# ── Config ────────────────────────────────────────────────────────────────────
 EMAIL_FROM     = os.environ["EMAIL_FROM"]
 EMAIL_PASSWORD = os.environ["EMAIL_PASSWORD"]
 EMAIL_TO       = os.environ["EMAIL_TO"]
@@ -25,16 +26,32 @@ MAX_PRICE_LAUNDRY    = 2600
 MAX_PRICE_NO_LAUNDRY = 2100
 BEDROOMS             = 1
 
-# Hoyt Ave & 31st St N/W stop coords
-SUBWAY_LAT  = 40.7737
-SUBWAY_LNG  = -73.9307
+# Hoyt Ave & 31st St N/W stop
+SUBWAY_LAT = 40.7737
+SUBWAY_LNG = -73.9307
 
 SEEN_FILE = "seen_listings.json"
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; ApartmentBot/1.0)",
-    "Accept": "application/json, text/html",
-}
+# Rotate user agents to avoid blocks
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+]
+_ua_index = 0
+
+def get_headers():
+    global _ua_index
+    ua = USER_AGENTS[_ua_index % len(USER_AGENTS)]
+    _ua_index += 1
+    return {
+        "User-Agent": ua,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.5",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Connection": "keep-alive",
+        "DNT": "1",
+    }
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def haversine_miles(lat1, lng1, lat2, lng2):
@@ -61,7 +78,7 @@ def parse_price(price):
 def price_ok(price, laundry):
     p = parse_price(price)
     if p is None:
-        return True  # can't parse, let it through
+        return True
     cap = MAX_PRICE_LAUNDRY if laundry else MAX_PRICE_NO_LAUNDRY
     return MIN_PRICE <= p <= cap
 
@@ -139,60 +156,22 @@ def send_email(listings):
     except Exception as e:
         log.error(f"Email failed: {e}")
 
-# ── RentHop ───────────────────────────────────────────────────────────────────
-def fetch_renthop(seen):
-    new_listings = []
-    url = (f"https://www.renthop.com/api/v1/listings/search/"
-           f"?min_price={MIN_PRICE}&max_price={MAX_PRICE_LAUNDRY}"
-           f"&bedrooms={BEDROOMS}&neighborhood=astoria&limit=50")
-    try:
-        log.info("   Fetching RentHop...")
-        r = requests.get(url, headers=HEADERS, timeout=20)
-        log.info(f"   RentHop: HTTP {r.status_code}, {len(r.text)} bytes")
-        r.raise_for_status()
-        items = r.json().get("listings", [])
-        log.info(f"   RentHop: {len(items)} listings")
-        for apt in items:
-            lid = str(apt.get("id") or apt.get("listing_id", ""))
-            if not lid:
-                continue
-            uid = hashlib.md5(f"renthop_{lid}".encode()).hexdigest()
-            if uid in seen:
-                continue
-            price = apt.get("price") or apt.get("rent", "?")
-            l = enrich({
-                "title":       apt.get("address") or apt.get("street_address", "Astoria"),
-                "price":       format_price(price),
-                "url":         apt.get("url") or f"https://www.renthop.com/listings/{lid}",
-                "source":      "RentHop",
-                "posted":      datetime.now().strftime("%b %d %H:%M"),
-                "location":    apt.get("neighborhood", ""),
-                "description": apt.get("description", ""),
-                "lat":         apt.get("latitude") or apt.get("lat"),
-                "lng":         apt.get("longitude") or apt.get("lng"),
-            })
-            if not price_ok(price, l["laundry"]):
-                continue
-            seen.add(uid)
-            new_listings.append(l)
-    except Exception as e:
-        log.warning(f"   RentHop error: {e}")
-    return new_listings
-
-# ── Craigslist JSON ───────────────────────────────────────────────────────────
+# ── Craigslist ────────────────────────────────────────────────────────────────
 def fetch_craigslist(seen):
     new_listings = []
-    url = (f"https://newyork.craigslist.org/search/que/apa"
-           f"?format=json&min_price={MIN_PRICE}&max_price={MAX_PRICE_LAUNDRY}"
-           f"&min_bedrooms={BEDROOMS}&max_bedrooms={BEDROOMS}&query=astoria")
+    url = (
+        f"https://newyork.craigslist.org/search/que/apa"
+        f"?format=json&min_price={MIN_PRICE}&max_price={MAX_PRICE_LAUNDRY}"
+        f"&min_bedrooms={BEDROOMS}&max_bedrooms={BEDROOMS}&query=astoria"
+    )
     try:
-        log.info("   Fetching Craigslist JSON...")
-        r = requests.get(url, headers=HEADERS, timeout=20)
+        log.info("   Fetching Craigslist...")
+        r = requests.get(url, headers=get_headers(), timeout=20)
         log.info(f"   Craigslist: HTTP {r.status_code}, {len(r.text)} bytes")
         r.raise_for_status()
         data = r.json()
         items = data.get("items", data if isinstance(data, list) else [])
-        log.info(f"   Craigslist: {len(items)} items")
+        log.info(f"   Craigslist: {len(items)} items found")
         for item in items:
             iid = str(item.get("id", ""))
             if not iid:
@@ -220,39 +199,47 @@ def fetch_craigslist(seen):
         log.warning(f"   Craigslist error: {e}")
     return new_listings
 
-# ── Zumper ────────────────────────────────────────────────────────────────────
-def fetch_zumper(seen):
+# ── StreetEasy ────────────────────────────────────────────────────────────────
+def fetch_streeteasy(seen):
     new_listings = []
-    # Astoria bounding box
-    url = (f"https://zumper.com/api/t/v1/listings"
-           f"?min_price={MIN_PRICE}&max_price={MAX_PRICE_LAUNDRY}"
-           f"&beds[]={BEDROOMS}"
-           f"&box=-73.91,40.76,-73.94,40.79"
-           f"&order_by=listed_on&order=desc&limit=50")
+    # StreetEasy has an internal API used by their mobile app — less blocked than the website
+    url = (
+        f"https://streeteasy.com/nyc/api/listings"
+        f"?areas[]=astoria"
+        f"&listing_type=rental"
+        f"&beds_min={BEDROOMS}&beds_max={BEDROOMS}"
+        f"&price_min={MIN_PRICE}&price_max={MAX_PRICE_LAUNDRY}"
+        f"&sort_by=listed_at&sort_direction=desc&limit=50"
+    )
+    headers = get_headers()
+    headers["Referer"] = "https://streeteasy.com/"
+    headers["X-Requested-With"] = "XMLHttpRequest"
     try:
-        log.info("   Fetching Zumper...")
-        r = requests.get(url, headers=HEADERS, timeout=20)
-        log.info(f"   Zumper: HTTP {r.status_code}, {len(r.text)} bytes")
+        log.info("   Fetching StreetEasy API...")
+        r = requests.get(url, headers=headers, timeout=20)
+        log.info(f"   StreetEasy: HTTP {r.status_code}, {len(r.text)} bytes")
         r.raise_for_status()
         data = r.json()
         listings = data.get("listings", data if isinstance(data, list) else [])
-        log.info(f"   Zumper: {len(listings)} listings")
+        log.info(f"   StreetEasy: {len(listings)} listings found")
         for apt in listings:
             lid = str(apt.get("id", ""))
             if not lid:
                 continue
-            uid = hashlib.md5(f"zumper_{lid}".encode()).hexdigest()
+            uid = hashlib.md5(f"se_{lid}".encode()).hexdigest()
             if uid in seen:
                 continue
-            price = apt.get("price", "?")
-            slug  = apt.get("slug", lid)
+            price = apt.get("price") or apt.get("rent", "?")
+            address = apt.get("address") or apt.get("full_address", "Astoria")
+            neighborhood = apt.get("neighborhood", "Astoria")
+            slug = apt.get("slug") or apt.get("url_path", lid)
             l = enrich({
-                "title":       apt.get("address") or apt.get("street", "Astoria"),
+                "title":       address,
                 "price":       format_price(price),
-                "url":         f"https://zumper.com/apartments-for-rent/p{slug}",
-                "source":      "Zumper",
+                "url":         f"https://streeteasy.com/rental/{slug}",
+                "source":      "StreetEasy",
                 "posted":      datetime.now().strftime("%b %d %H:%M"),
-                "location":    apt.get("neighborhood", "Astoria"),
+                "location":    neighborhood,
                 "description": apt.get("description", ""),
                 "lat":         apt.get("latitude") or apt.get("lat"),
                 "lng":         apt.get("longitude") or apt.get("lng"),
@@ -262,7 +249,7 @@ def fetch_zumper(seen):
             seen.add(uid)
             new_listings.append(l)
     except Exception as e:
-        log.warning(f"   Zumper error: {e}")
+        log.warning(f"   StreetEasy error: {e}")
     return new_listings
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
@@ -279,9 +266,8 @@ def main():
     while True:
         log.info("🔍 Checking for new listings...")
         new = []
-        new += fetch_renthop(seen)
         new += fetch_craigslist(seen)
-        new += fetch_zumper(seen)
+        new += fetch_streeteasy(seen)
 
         if first_run:
             log.info(f"   First run: indexed {len(seen)} existing listings (no email sent)")
