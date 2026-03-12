@@ -104,14 +104,18 @@ def fetch_craigslist(seen):
     new_listings = []
     for feed_url in CRAIGSLIST_FEEDS:
         try:
+            log.info(f"   Fetching Craigslist: {feed_url}")
             r = requests.get(feed_url, headers=HEADERS, timeout=15)
+            log.info(f"   Craigslist response: HTTP {r.status_code}, {len(r.text)} bytes")
             r.raise_for_status()
             root = ET.fromstring(r.text)
-            ns = {"cl": "http://www.craigslist.org/about/cl-bulk-update-0.1"}
             channel = root.find("channel")
             if channel is None:
+                log.warning("   Craigslist: no <channel> found in RSS")
                 continue
-            for item in channel.findall("item"):
+            items = channel.findall("item")
+            log.info(f"   Craigslist: found {len(items)} items in feed")
+            for item in items:
                 link  = item.findtext("link", "").strip()
                 title = item.findtext("title", "No title").strip()
                 price_el = item.find("{http://www.craigslist.org/about/cl-bulk-update-0.1}price")
@@ -125,27 +129,33 @@ def fetch_craigslist(seen):
                         "url": link, "source": "Craigslist",
                         "posted": pubdate, "location": ""
                     })
+        except ET.ParseError as e:
+            log.warning(f"   Craigslist XML parse error: {e} — response was: {r.text[:300]}")
         except Exception as e:
-            log.warning(f"Craigslist feed error ({feed_url}): {e}")
+            log.warning(f"   Craigslist feed error ({feed_url}): {e}")
     return new_listings
 
 # ── StreetEasy ────────────────────────────────────────────────────────────────
 def fetch_streeteasy(seen):
     new_listings = []
     try:
+        log.info(f"   Fetching StreetEasy: {STREETEASY_URL}")
         r = requests.get(STREETEASY_URL, headers=HEADERS, timeout=20)
+        log.info(f"   StreetEasy response: HTTP {r.status_code}, {len(r.text)} bytes")
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
-        # StreetEasy listing cards
         cards = soup.select("li[data-gtm-listing-id]") or soup.select("article.ListingCard")
+        log.info(f"   StreetEasy: found {len(cards)} listing cards")
         if not cards:
             # fallback: look for any anchor with /rental/ in href
             cards = soup.select("a[href*='/rental/']")
-        for card in cards[:30]:  # cap at 30 per check
+            log.info(f"   StreetEasy fallback: found {len(cards)} rental links")
+        for card in cards[:30]:
             if card.name == "a":
                 link  = "https://streeteasy.com" + card["href"] if card["href"].startswith("/") else card["href"]
                 title = card.get_text(strip=True)[:80]
                 price = ""
+                location = ""
             else:
                 a = card.select_one("a[href*='/rental/']") or card.select_one("a")
                 if not a:
@@ -170,10 +180,10 @@ def fetch_streeteasy(seen):
                     "url": link,
                     "source": "StreetEasy",
                     "posted": datetime.now().strftime("%b %d %H:%M"),
-                    "location": location if 'location' in dir() else ""
+                    "location": location
                 })
     except Exception as e:
-        log.warning(f"StreetEasy error: {e}")
+        log.warning(f"   StreetEasy error: {e}")
     return new_listings
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
